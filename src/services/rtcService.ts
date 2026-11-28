@@ -209,8 +209,13 @@ class RTCService {
       callbacks.onComplete();
       this.transferRequests.delete(peerId);
     } catch (err) {
-      console.error("[RTCService] Transfer error:", err);
-      callbacks.onError(err as Error);
+      // A cancel already reported itself through onCancel; don't also fail.
+      const wasCancelled = !this.transferRequests.has(peerId);
+      if (!wasCancelled) {
+        console.error("[RTCService] Transfer error:", err);
+        callbacks.onError(err as Error);
+        this.transferRequests.delete(peerId);
+      }
       this.cleanupPeer(peerId);
     }
   }
@@ -225,6 +230,7 @@ class RTCService {
     this.transferRequests.set(peerId, { files, callbacks });
 
     const peerConnection = this.connectionManager.createPeerConnection(peerId);
+    this.connectionManager.markExplicitOffer(peerConnection);
     const dataChannel = peerConnection.createDataChannel("fileTransfer", {
       ordered: true,
     });

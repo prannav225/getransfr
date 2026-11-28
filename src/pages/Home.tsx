@@ -4,7 +4,10 @@ import { useFileTransfer } from "@/hooks/useFileTransfer";
 import { TransferProgress } from "../components/files/TransferProgress";
 import { FileTransferModal } from "@/components/modals/FileTransferModal";
 import { SettingsModal } from "@/components/modals/SettingsModal";
-import { TransferHistoryModal } from "@/components/modals/TransferHistoryModal";
+import {
+  TransferHistoryModal,
+  TransferHistoryItem,
+} from "@/components/modals/TransferHistoryModal";
 import { lazy, Suspense, useEffect, useState, useRef } from "react";
 import {
   FileMetadata,
@@ -34,6 +37,7 @@ import { useHaptics } from "@/hooks/useHaptics";
 import { useWakeLock } from "@/hooks/useWakeLock";
 import { eventBus, EVENTS } from "@/utils/events";
 import { addToHistory } from "@/utils/history";
+import { takeSharedFiles } from "@/services/sharedFiles";
 
 declare global {
   interface Window {
@@ -48,6 +52,16 @@ declare global {
     };
   }
 }
+
+interface IncomingFileRequest {
+  peerId?: string;
+  files: FileMetadata[];
+  handleAccept: (handle?: FileSystemHandle | null) => void;
+  handleDecline: () => void;
+}
+
+/** Above this size, received files are streamed to a user-chosen folder. */
+const STREAM_TO_DISK_THRESHOLD = 100 * 1024 * 1024;
 
 export function Home() {
   const { currentDevice, connectedDevices, updateDeviceName, randomizeAvatar, refreshDevices, isRefreshing } = useDevices();
@@ -77,7 +91,7 @@ export function Home() {
   const [activeTab, setActiveTab] = useState<"receive" | "send">("receive");
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
-  const [transferHistory, setTransferHistory] = useState<any[]>(() => {
+  const [transferHistory, setTransferHistory] = useState<TransferHistoryItem[]>(() => {
     try {
       const saved = localStorage.getItem("transfer_history");
       return saved ? JSON.parse(saved) : [];
@@ -99,11 +113,35 @@ export function Home() {
     deviceName: "",
   });
 
-  const [fileTransferRequest, setFileTransferRequest] = useState<{
-    files: FileMetadata[];
-    handleAccept: (handle?: FileSystemHandle | null) => void;
-    handleDecline: () => void;
-  } | null>(null);
+  const [fileTransferRequest, setFileTransferRequest] =
+    useState<IncomingFileRequest | null>(null);
+  // Mirrors fileTransferRequest so event handlers can see whether a prompt is open
+  const pendingRequestRef = useRef<IncomingFileRequest | null>(null);
+  const closeFileRequest = () => {
+    pendingRequestRef.current = null;
+    setFileTransferRequest(null);
+  };
+
+  const acceptFileRequest = (request: IncomingFileRequest) => {
+    const total = request.files.reduce((acc, f) => acc + f.size, 0);
+    closeFileRequest();
+    // Big transfers are streamed straight to a folder the user picks, so they
+    // don't have to fit in memory. Must run inside the click (user gesture).
+    if (total >= STREAM_TO_DISK_THRESHOLD && window.showDirectoryPicker) {
+      window
+        .showDirectoryPicker({ mode: "readwrite", id: "getransfr-downloads", startIn: "downloads" })
+        .then((dir) => request.handleAccept(dir as unknown as FileSystemHandle))
+        .catch((err: unknown) => {
+          // Picker dismissed or blocked: fall back to regular downloads
+          if ((err as DOMException)?.name !== "AbortError") {
+            console.warn("[Receive] Folder picker failed, using downloads", err);
+          }
+          request.handleAccept(null);
+        });
+      return;
+    }
+    request.handleAccept(null);
+  };
 
   const handleClearHistory = () => {
     setTransferHistory([]);
@@ -142,16 +180,27 @@ export function Home() {
 
   // Event Listeners for Transfer Events
   useEffect(() => {
-    const handleTransferRequest = (data: any) => {
+    const handleTransferRequest = (data: IncomingFileRequest) => {
+      // One prompt at a time: politely decline anything that arrives meanwhile
+      if (pendingRequestRef.current) {
+        data.handleDecline();
+        toast("Declined a second transfer request while one was open");
+        return;
+      }
+      pendingRequestRef.current = data;
       setFileTransferRequest(data);
     };
 
-    const handleTextReceived = (data: { from: string; text: string }) => {
+    const handleTextReceived = (data: { from: string; fromName?: string; text: string }) => {
+      const sender =
+        data.fromName ||
+        connectedDevicesRef.current.find((d) => d.socketId === data.from)?.name ||
+        "Nearby device";
       setTextModal({
         isOpen: true,
         mode: "receive",
         text: data.text,
-        deviceName: data.from,
+        deviceName: sender,
       });
     };
 
@@ -182,12 +231,57 @@ export function Home() {
     };
   }, []);
 
+  // Files arriving from the OS share sheet (Web Share Target) or from
+  // "Open with Getransfr" (File Handling API) go straight to the Send tab.
+  useEffect(() => {
+    const loadIntoSend = (files: File[]) => {
+      if (files.length === 0) return;
+      setSelectedFiles(files);
+      setActiveTab("send");
+      toast.success(
+        `${files.length} file${files.length > 1 ? "s" : ""} ready to send`
+      );
+    };
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("share-target") || params.has("share-error")) {
+      if (params.has("share-error")) {
+        toast.error("Couldn't receive the shared files");
+      } else {
+        takeSharedFiles()
+          .then(loadIntoSend)
+          .catch((err) => console.error("[Share] Failed to read shared files", err));
+      }
+      // Drop the marker so a reload doesn't re-trigger it
+      params.delete("share-target");
+      params.delete("share-error");
+      const query = params.toString();
+      window.history.replaceState(
+        null,
+        "",
+        window.location.pathname + (query ? `?${query}` : "") + window.location.hash
+      );
+    }
+
+    window.launchQueue?.setConsumer(async ({ files: handles }) => {
+      if (!handles?.length) return;
+      try {
+        const files = await Promise.all(handles.map((h) => h.getFile()));
+        loadIntoSend(files);
+      } catch (err) {
+        console.error("[FileHandler] Failed to open launched files", err);
+      }
+    });
+  }, [setSelectedFiles]);
+
   useEffect(() => {
     const handleHistoryUpdate = () => {
       try {
         const saved = localStorage.getItem("transfer_history");
         if (saved) setTransferHistory(JSON.parse(saved));
-      } catch {}
+      } catch {
+        // Corrupt history in storage; keep what's on screen
+      }
     };
     window.addEventListener("transfer_history_updated", handleHistoryUpdate);
     return () => window.removeEventListener("transfer_history_updated", handleHistoryUpdate);
@@ -219,13 +313,10 @@ export function Home() {
         {fileTransferRequest && (
           <FileTransferModal
             files={fileTransferRequest.files}
-            onConfirm={async () => {
-              fileTransferRequest.handleAccept();
-              setFileTransferRequest(null);
-            }}
+            onConfirm={() => acceptFileRequest(fileTransferRequest)}
             onCancel={() => {
               fileTransferRequest.handleDecline();
-              setFileTransferRequest(null);
+              closeFileRequest();
             }}
           />
         )}

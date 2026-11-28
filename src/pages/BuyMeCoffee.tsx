@@ -1,3 +1,4 @@
+import type { TransferHistoryItem } from "@/components/modals/TransferHistoryModal";
 import { useState } from "react";
 import { Header } from "@/components/layout/Header";
 import { SettingsModal } from "@/components/modals/SettingsModal";
@@ -12,7 +13,7 @@ export function BuyMeCoffee() {
   const { currentDevice, updateDeviceName, randomizeAvatar } = useDevices();
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
-  const [transferHistory, setTransferHistory] = useState<any[]>(() => {
+  const [transferHistory, setTransferHistory] = useState<TransferHistoryItem[]>(() => {
     try {
       const saved = localStorage.getItem("transfer_history");
       return saved ? JSON.parse(saved) : [];

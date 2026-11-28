@@ -5,6 +5,11 @@ import {
   FileSystemFileHandle,
 } from "../../types/transfer";
 import { eventBus, EVENTS } from "../../utils/events";
+import {
+  createUniqueFile,
+  safeDirSegments,
+  safeFileName,
+} from "../../utils/fileNames";
 
 // Define browser types for File System Access API if not in global
 interface FileSystemWritableFileStream extends WritableStream {
@@ -64,6 +69,8 @@ class RTCFileTransferManager {
     new Map();
   private totalAcked: Map<string, number> = new Map();
   private lastReceiverUiUpdate: Map<string, number> = new Map();
+  /** Aborts the in-progress send for a peer (cancel / disconnect). */
+  private activeSends: Map<string, (err: Error) => void> = new Map();
 
   private static CHUNK_SIZE = 256 * 1024; // 256KB - Optimal for mobile network stacks
   private static BUFFER_THRESHOLD = 4 * 1024 * 1024; // 4MB safe network buffer
@@ -143,7 +150,24 @@ class RTCFileTransferManager {
     // Configure the data channel for high-speed bursts
     dataChannel.bufferedAmountLowThreshold = 2 * 1024 * 1024; // 2MB "low" signal
 
-    return new Promise((resolve, reject) => {
+    return new Promise<void>((resolveSend, rejectSend) => {
+      let settled = false;
+      const resolve = () => {
+        if (settled) return;
+        settled = true;
+        this.activeSends.delete(peerId);
+        resolveSend();
+      };
+      const reject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        this.activeSends.delete(peerId);
+        worker.terminate();
+        dataChannel.onbufferedamountlow = null;
+        rejectSend(err);
+      };
+      this.activeSends.set(peerId, reject);
+
       let readOffset = 0;
       let sentOffset = 0;
       let lastUiUpdate = 0;
@@ -153,8 +177,12 @@ class RTCFileTransferManager {
       let isWaitingForAck = false;
 
       const requestNextChunk = () => {
-        if (readOffset >= file.size || dataChannel.readyState !== "open")
+        if (settled) return;
+        if (dataChannel.readyState !== "open") {
+          reject(new Error("Connection lost"));
           return;
+        }
+        if (readOffset >= file.size) return;
 
         // Flow control balancing Network vs Disk capacity
         const totalSentSoFar = batchBase + sentOffset;
@@ -236,7 +264,14 @@ class RTCFileTransferManager {
                 if (dataChannel.bufferedAmount === 0 || dataChannel.readyState !== "open") {
                   try {
                     dataChannel.send(
-                      JSON.stringify({ type: "file-complete", name: file.name })
+                      JSON.stringify({
+                        type: "file-complete",
+                        // Must match the name sent in the metadata message,
+                        // which uses the relative path for folder uploads.
+                        name:
+                          (file as File & { webkitRelativePath?: string })
+                            .webkitRelativePath || file.name,
+                      })
                     );
                   } catch (e) {
                     console.warn("[RTC] Failed to send file-complete signal", e);
@@ -259,6 +294,25 @@ class RTCFileTransferManager {
           reject(new Error(error));
         }
       };
+
+      // Empty files have no chunks; finish them straight away
+      if (file.size === 0) {
+        worker.terminate();
+        try {
+          dataChannel.send(
+            JSON.stringify({
+              type: "file-complete",
+              name:
+                (file as File & { webkitRelativePath?: string })
+                  .webkitRelativePath || file.name,
+            })
+          );
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
+        return;
+      }
 
       requestNextChunk();
     });
@@ -288,21 +342,10 @@ class RTCFileTransferManager {
             peerId
           ) as unknown as FileSystemDirectoryHandle;
           if (dirHandle) {
-            const pathParts = currentFile.name.split("/");
-            const fileName = pathParts.pop()!;
-            let currentDir = dirHandle;
-
-            // Traverse/Create subdirectories
-            for (const part of pathParts) {
-              if (!part) continue;
-              currentDir = await currentDir.getDirectoryHandle(part, {
-                create: true,
-              });
-            }
-
-            const handle = await currentDir.getFileHandle(fileName, {
-              create: true,
-            });
+            const handle = await this.createTargetFile(
+              dirHandle,
+              currentFile.name
+            );
             stream =
               (await handle.createWritable()) as FileSystemWritableFileStream;
             if (stream) {
@@ -374,6 +417,16 @@ class RTCFileTransferManager {
       const metadata = this.metadata.get(peerId);
       if (!metadata) return;
 
+      const peerMap = this.chunks.get(peerId);
+      // Chunks are keyed by the metadata entry being received; prefer it
+      // over the sender-supplied name so older senders still work.
+      const currentMeta = metadata[this.currentFileIndices.get(peerId) || 0];
+      const key = peerMap?.has(fileName) ? fileName : currentMeta?.name;
+      const fileChunks = key ? peerMap?.get(key) : undefined;
+      const dirHandle = this.dirHandles.get(peerId) as unknown as
+        | FileSystemDirectoryHandle
+        | undefined;
+
       if (stream) {
         try {
           await stream.close();
@@ -381,23 +434,29 @@ class RTCFileTransferManager {
           console.error("[RTC] Save close fail:", err);
         }
         this.fileStreams.delete(peerId);
-      } else {
-        const peerMap = this.chunks.get(peerId);
-        const fileChunks = peerMap?.get(fileName);
-        if (fileChunks && fileChunks.length > 0) {
-          const fileMeta = metadata.find((m) => m.name === fileName);
-          const blob = new Blob(fileChunks as unknown as BlobPart[], {
-            type: fileMeta?.type || "application/octet-stream",
-          });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = fileName;
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-          URL.revokeObjectURL(url);
-          peerMap?.delete(fileName);
+      } else if (fileChunks?.length || (!dirHandle && currentMeta?.size === 0)) {
+        // In-memory path (no folder chosen, or writing to it failed)
+        const blob = new Blob((fileChunks || []) as unknown as BlobPart[], {
+          type: currentMeta?.type || "application/octet-stream",
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = safeFileName(key || fileName);
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        // Give the browser a moment to start the download before revoking
+        setTimeout(() => URL.revokeObjectURL(url), 10_000);
+        if (key) peerMap?.delete(key);
+      } else if (dirHandle && currentMeta) {
+        // Empty file: no chunk ever opened a stream, so create it here
+        try {
+          const handle = await this.createTargetFile(dirHandle, currentMeta.name);
+          const empty = await handle.createWritable();
+          await empty.close();
+        } catch (err) {
+          console.error("[RTC] Failed to create empty file:", err);
         }
       }
       const nextIdx = (this.currentFileIndices.get(peerId) || 0) + 1;
@@ -412,7 +471,21 @@ class RTCFileTransferManager {
     });
   }
 
+  /** Creates (sub)folders for a relative path and a non-clobbering file. */
+  private async createTargetFile(
+    dirHandle: FileSystemDirectoryHandle,
+    relativePath: string
+  ): ReturnType<typeof createUniqueFile> {
+    let currentDir = dirHandle;
+    for (const part of safeDirSegments(relativePath)) {
+      currentDir = await currentDir.getDirectoryHandle(part, { create: true });
+    }
+    return createUniqueFile(currentDir, safeFileName(relativePath));
+  }
+
   public cleanup(peerId: string): void {
+    this.activeSends.get(peerId)?.(new Error("Transfer cancelled"));
+    this.activeSends.delete(peerId);
     const stream = this.fileStreams.get(peerId);
     if (stream) {
       stream.close().catch(() => {});

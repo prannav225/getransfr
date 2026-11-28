@@ -59,25 +59,6 @@ export function useFileTransfer() {
         const cancel = await rtcService.sendFiles(peerId, files, {
           onProgress: (p) => {
             setProgress(p);
-            if (p === 100) {
-              triggerHaptic("success");
-              setTimeout(() => {
-                setIsSending(false);
-                setCancelTransfer(null);
-                setSelectedFiles([]);
-                files.forEach(file => {
-                  addToHistory({
-                    fileName: file.name,
-                    fileSize: file.size,
-                    peerName: target.name,
-                    isSent: true,
-                    mimeType: file.type
-                  });
-                });
-
-                releaseWakeLock();
-              }, 2000);
-            }
           },
           onComplete: () => {
             setProgress(100);
@@ -126,7 +107,7 @@ export function useFileTransfer() {
         throw error;
       }
     },
-    [selectedFiles, isSending, triggerHaptic, requestWakeLock, releaseWakeLock]
+    [isSending, triggerHaptic, requestWakeLock, releaseWakeLock]
   );
 
   const handleSendFiles = useCallback(

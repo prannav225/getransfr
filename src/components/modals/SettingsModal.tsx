@@ -1,5 +1,8 @@
 import { useState } from "react";
-import { X, Shield, Coffee, RefreshCw, Smartphone } from "lucide-react";
+import { X, Shield, Coffee, RefreshCw, Smartphone, Bell, Link2 } from "lucide-react";
+import { usePairs } from "@/hooks/usePairs";
+import { unpair } from "@/services/pairing";
+import { PairDeviceModal } from "@/components/modals/PairDeviceModal";
 import { Device } from "@/types/device";
 import toast from "react-hot-toast";
 import { Link } from "wouter";
@@ -23,6 +26,24 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [isEditingName, setIsEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(currentDevice?.name || "Titanium Eclipse");
+  const pairs = usePairs();
+  const [pairOpen, setPairOpen] = useState(false);
+  const notificationsSupported = typeof Notification !== "undefined";
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | "unsupported"
+  >(notificationsSupported ? Notification.permission : "unsupported");
+
+  const enableNotifications = async () => {
+    if (!notificationsSupported) return;
+    try {
+      const result = await Notification.requestPermission();
+      setNotificationPermission(result);
+      if (result === "granted") toast.success("Snippet notifications enabled");
+      else if (result === "denied") toast.error("Notifications are blocked in your browser settings");
+    } catch {
+      toast.error("Couldn't enable notifications");
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -121,6 +142,83 @@ export function SettingsModal({
             </div>
           </div>
 
+          {/* PAIRED DEVICES */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                Paired Devices
+              </h3>
+              <button onClick={() => setPairOpen(true)} className="text-xs text-primary font-semibold hover:underline">
+                + Pair a device
+              </button>
+            </div>
+            <div className="rounded-2xl bg-secondary/60 border border-border/30 divide-y divide-border/20 overflow-hidden">
+              {pairs.length === 0 ? (
+                <div className="p-4 flex items-center gap-3">
+                  <Link2 className="w-5 h-5 text-primary shrink-0" />
+                  <p className="text-xs text-muted-foreground">
+                    Nearby devices show up automatically. Pair with a device on another network to send to it
+                    from anywhere.
+                  </p>
+                </div>
+              ) : (
+                pairs.map((p) => (
+                  <div key={p.peerId} className="p-4 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-bold text-foreground truncate">{p.peerName}</h4>
+                      <p className="text-xs text-muted-foreground">
+                        Paired {new Date(p.pairedAt).toLocaleDateString()}
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => {
+                        if (window.confirm(`Unpair ${p.peerName}? You'll stop seeing each other when you're on different networks.`)) {
+                          unpair(p.peerId);
+                          toast.success(`Unpaired ${p.peerName}`);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg border border-border/40 text-xs font-bold text-muted-foreground hover:text-destructive hover:border-destructive/40 transition-colors"
+                    >
+                      Unpair
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* NOTIFICATIONS */}
+          <div className="space-y-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+              Notifications
+            </h3>
+            <div className="rounded-2xl bg-secondary/60 border border-border/30 p-4 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <Bell className="w-5 h-5 text-primary" />
+                <div>
+                  <h4 className="text-sm font-bold text-foreground">Snippet alerts</h4>
+                  <p className="text-xs text-muted-foreground">
+                    {notificationPermission === "granted"
+                      ? "On: you'll be notified when this tab is in the background"
+                      : notificationPermission === "denied"
+                      ? "Blocked in browser settings"
+                      : notificationPermission === "unsupported"
+                      ? "Not supported in this browser"
+                      : "Get notified about snippets while the tab is hidden"}
+                  </p>
+                </div>
+              </div>
+              {notificationPermission === "default" && (
+                <button
+                  onClick={enableNotifications}
+                  className="px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-bold hover:opacity-90 transition-opacity"
+                >
+                  Enable
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* LEGAL & COMPLIANCE */}
           <div className="space-y-2">
             <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
@@ -171,6 +269,7 @@ export function SettingsModal({
           </div>
         </div>
       </div>
+      <PairDeviceModal isOpen={pairOpen} onClose={() => setPairOpen(false)} />
     </div>
   );
 }

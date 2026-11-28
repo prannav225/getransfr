@@ -1,3 +1,4 @@
+import type { TransferHistoryItem } from "@/components/modals/TransferHistoryModal";
 import { useState } from "react";
 import { Header } from "@/components/layout/Header";
 import { SettingsModal } from "@/components/modals/SettingsModal";
@@ -12,7 +13,7 @@ export function PrivacyPolicy() {
   const { currentDevice, updateDeviceName, randomizeAvatar } = useDevices();
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
-  const [transferHistory, setTransferHistory] = useState<any[]>(() => {
+  const [transferHistory, setTransferHistory] = useState<TransferHistoryItem[]>(() => {
     try {
       const saved = localStorage.getItem("transfer_history");
       return saved ? JSON.parse(saved) : [];
@@ -28,10 +29,10 @@ export function PrivacyPolicy() {
 
   const privacyGuarantees = [
     "No user accounts or logins required",
-    "No personal data collection (PII)",
+    "No personal profiles: your IP is used in memory only, to find nearby devices",
     "No file content inspection or profiling",
-    "No behavioral tracking or analytics",
-    "No cloud server file storage",
+    "Only anonymous, cookie-free usage analytics",
+    "Files are never uploaded or stored on a server",
     "No third-party data selling or sharing",
   ];
 
@@ -96,11 +97,11 @@ export function PrivacyPolicy() {
               </h1>
 
               <p className="text-sm sm:text-base text-muted-foreground leading-relaxed font-normal">
-                Getransfr is engineered from the ground up for absolute local privacy. Your files, text snippets, and transfers never touch or sit on central cloud servers.
+                Getransfr sends files directly between your devices. Files are never uploaded to or stored on our servers. Text snippets pass through our signaling server in memory to reach the other device and are never logged or stored.
               </p>
 
               <div className="pt-2 flex items-center gap-4 text-xs text-muted-foreground font-semibold">
-                <span>Effective Date: August 2026</span>
+                <span>Effective Date: November 2026</span>
                 <span>•</span>
                 <span>Version {typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__.split('+')[0] : '1.0.2'}</span>
               </div>
@@ -149,7 +150,7 @@ export function PrivacyPolicy() {
             </div>
 
             <p className="text-xs text-muted-foreground leading-relaxed pl-1">
-              Signaling servers are used exclusively to facilitate initial WebRTC handshake discovery. Once connected, all data flows directly peer-to-peer over your local network or WebRTC channel with 0% server data retention.
+              The signaling server introduces devices on the same network and relays connection setup messages and text snippets. It sees your IP address (used only to group devices on the same network, never shared with other users), your device name and a random device ID, and keeps them in memory only while you're connected. File data then flows directly between devices over an encrypted WebRTC channel (DTLS). If a direct path isn't possible, the encrypted data may pass through a TURN relay server, which cannot read it. Between two phones running the Android app on the same Wi-Fi, files are sent over a direct local HTTP connection, which is not encrypted. If you pair with a device on another network, the server shows you to each other using a pairing token stored on both devices; it doesn't keep a list of pairings, and either device can unpair at any time. Transfers to paired devices on other networks always use encrypted WebRTC.
             </p>
           </div>
 
@@ -186,7 +187,7 @@ export function PrivacyPolicy() {
                 <h3>On-Device Storage</h3>
               </div>
               <p className="text-xs text-muted-foreground leading-relaxed">
-                Temporary parameters (such as your custom device nickname or transfer history logs) are stored purely within your local browser/app sandbox (LocalStorage / SharedPreferences). They never leave your device.
+                Your device name, device ID and transfer history are stored in your browser or app (LocalStorage / SharedPreferences). Your device name and ID are shared with the signaling server and shown to devices on your network so they can find you; your transfer history never leaves your device.
               </p>
             </div>
 
@@ -196,7 +197,7 @@ export function PrivacyPolicy() {
                 <h3>Infrastructure & Analytics</h3>
               </div>
               <p className="text-xs text-muted-foreground leading-relaxed">
-                We host static client files on Vercel with minimal service health monitoring. These hosting providers have zero access or visibility into file content being transferred.
+                The web app is hosted on Vercel and uses Vercel Web Analytics and Speed Insights, which collect anonymous, aggregated page-view and performance data without cookies. Google STUN servers see your public IP address while WebRTC connections are set up. The Android app loads avatar images from DiceBear (api.dicebear.com) using your avatar seed, which defaults to your device name. None of these services can see the files you transfer.
               </p>
             </div>
           </div>

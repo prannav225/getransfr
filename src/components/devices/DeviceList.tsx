@@ -1,5 +1,8 @@
 import { useState } from "react";
-import { Clipboard as ClipboardIcon, Send, Wifi, Smartphone, Globe, RefreshCw, Loader2, Radar } from "lucide-react";
+import { Clipboard as ClipboardIcon, Send, Wifi, Smartphone, Globe, RefreshCw, Loader2, Radar, Link2 } from "lucide-react";
+import { usePairs } from "@/hooks/usePairs";
+import { PairDeviceModal } from "@/components/modals/PairDeviceModal";
+import { generateAvatar } from "@/services/avatar";
 import { Device } from "@/types/device";
 import toast from "react-hot-toast";
 import { motion, AnimatePresence } from "framer-motion";
@@ -26,6 +29,8 @@ export function DeviceList({
   isRefreshing = false,
 }: DeviceListProps) {
   const [sendingDeviceId, setSendingDeviceId] = useState<string | null>(null);
+  const [pairOpen, setPairOpen] = useState(false);
+  const pairs = usePairs();
 
   const uniqueDevices = Array.from(
     new Map(
@@ -43,6 +48,10 @@ export function DeviceList({
         .map((device) => [device.id, device])
     ).values()
   );
+
+  // Paired devices that aren't online right now
+  const onlineIds = new Set(uniqueDevices.map((d) => d.id));
+  const offlinePairs = pairs.filter((p) => !onlineIds.has(p.peerId));
 
   const handleDeviceClick = async (device: Device) => {
     if (selectedFiles.length === 0) {
@@ -74,6 +83,14 @@ export function DeviceList({
         </h3>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            onClick={() => setPairOpen(true)}
+            className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-secondary hover:bg-secondary/80 border border-border/30 text-foreground transition-all active:scale-95 text-xs font-semibold h-7 leading-none"
+            title="Pair with a device on another network"
+          >
+            <Link2 className="w-3.5 h-3.5" />
+            <span>Pair</span>
+          </button>
           {onRefreshDevices && (
             <button
               onClick={() => {
@@ -144,6 +161,12 @@ export function DeviceList({
                   </div>
                   <span>Desktops can connect by visiting <strong>getransfr.com</strong>.</span>
                 </div>
+                <button onClick={() => setPairOpen(true)} className="flex items-center gap-3 text-left hover:text-foreground">
+                  <div className="w-6 h-6 rounded-full bg-secondary flex items-center justify-center shrink-0">
+                    <Link2 className="w-3 h-3 text-primary" />
+                  </div>
+                  <span>Sending to someone far away? <strong className="text-primary">Pair a device</strong> once with a code.</span>
+                </button>
               </div>
             </div>
           </motion.div>
@@ -182,7 +205,13 @@ export function DeviceList({
                         {device.name}
                       </h4>
                       <span className="text-xs text-muted-foreground truncate">
-                        {isTargetSending ? "Connecting & sending..." : "Tap to send • Direct P2P"}
+                        {isTargetSending
+                          ? "Connecting & sending..."
+                          : device.nearby === false
+                          ? "Paired • over the internet, encrypted"
+                          : device.paired
+                          ? "Paired • nearby"
+                          : "Tap to send • Direct P2P"}
                       </span>
                     </div>
                   </div>
@@ -219,6 +248,25 @@ export function DeviceList({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {offlinePairs.length > 0 && (
+        <div className="flex flex-col gap-2">
+          {offlinePairs.map((p) => (
+            <div
+              key={p.peerId}
+              className="flex items-center gap-3 p-3 rounded-2xl bg-card/60 border border-dashed border-border/40 opacity-70"
+            >
+              <img src={generateAvatar(p.peerName)} alt={p.peerName} className="w-9 h-9 rounded-full bg-secondary grayscale" />
+              <div className="flex flex-col min-w-0">
+                <span className="text-sm font-semibold text-foreground truncate">{p.peerName}</span>
+                <span className="text-xs text-muted-foreground">Paired • offline. Ask them to open Getransfr</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <PairDeviceModal isOpen={pairOpen} onClose={() => setPairOpen(false)} />
     </div>
   );
 }

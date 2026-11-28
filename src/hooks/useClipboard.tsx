@@ -5,7 +5,7 @@ import { eventBus, EVENTS } from '@/utils/events';
 
 export function useClipboard() {
   useEffect(() => {
-    const cleanup = clipboardService.onReceive(({ from, text }) => {
+    const cleanup = clipboardService.onReceive(({ from, fromName, text }) => {
       // Deduplication Logic:
       // Check if we already processed this exact text recently (persist across refreshes)
       const lastText = sessionStorage.getItem('last_received_text');
@@ -32,11 +32,11 @@ export function useClipboard() {
       sessionStorage.setItem('last_received_time', now.toString());
 
       // Dispatch custom event for Home component to handle
-      eventBus.emit(EVENTS.TEXT_TRANSFER_REQUEST, { from, text });
+      eventBus.emit(EVENTS.TEXT_TRANSFER_REQUEST, { from, fromName, text });
       
       // Also trigger a system notification if enabled
-      if (Notification.permission === 'granted') {
-          new Notification('New Shared Text', {
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.visibilityState !== 'visible') {
+          new Notification(fromName ? `Snippet from ${fromName}` : 'New Shared Text', {
               body: text.length > 50 ? text.substring(0, 47) + '...' : text,
               icon: '/getransfr-logo.png'
           });

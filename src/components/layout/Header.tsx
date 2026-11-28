@@ -1,3 +1,4 @@
+import { Device } from "@/types/device";
 import { Sun, Moon, History, Settings } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTheme } from "@/components/ThemeProvider";
@@ -8,7 +9,7 @@ interface HeaderProps {
   activeTab?: "receive" | "send";
   onOpenHistory?: () => void;
   onOpenSettings?: () => void;
-  currentDevice?: any;
+  currentDevice?: Device | null;
 }
 
 export function Header({

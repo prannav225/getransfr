@@ -1,4 +1,5 @@
 import { Socket } from "socket.io-client";
+import { getIceServers } from "../socket";
 
 // WebRTC Stats interfaces for type safety
 interface RTCTransportStats extends RTCStats {
@@ -17,6 +18,12 @@ interface RTCIceCandidateStats extends RTCStats {
 class RTCConnectionManager {
   private peerConnections: Map<string, RTCPeerConnection> = new Map();
   private pendingCandidates: Map<string, RTCIceCandidateInit[]> = new Map();
+  /**
+   * Connections whose initial offer the caller sends explicitly. Creating the
+   * data channel also fires `negotiationneeded`; answering that too produced a
+   * second, conflicting offer ("order of m-lines ... doesn't match").
+   */
+  private explicitOffers = new WeakSet<RTCPeerConnection>();
   private socket: Socket;
 
   constructor(socket: Socket) {
@@ -31,13 +38,7 @@ class RTCConnectionManager {
     this.closePeerConnection(peerId);
 
     const peerConnection = new RTCPeerConnection({
-      iceServers: [
-        { urls: "stun:stun.l.google.com:19302" },
-        { urls: "stun:stun1.l.google.com:19302" },
-        { urls: "stun:stun2.l.google.com:19302" },
-        { urls: "stun:stun3.l.google.com:19302" },
-        { urls: "stun:stun4.l.google.com:19302" },
-      ],
+      iceServers: getIceServers(),
       iceCandidatePoolSize: 10,
     });
 
@@ -86,7 +87,7 @@ class RTCConnectionManager {
 
     pc.onnegotiationneeded = async () => {
       console.log(`[RTC] Negotiation needed for ${peerId} (signalingState: ${pc.signalingState})`);
-      if (pc.signalingState !== "stable") return;
+      if (this.explicitOffers.has(pc) || pc.signalingState !== "stable") return;
       try {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
@@ -201,6 +202,11 @@ class RTCConnectionManager {
         }
       }
     }
+  }
+
+  /** The caller will create and send the offer itself (see explicitOffers). */
+  markExplicitOffer(pc: RTCPeerConnection): void {
+    this.explicitOffers.add(pc);
   }
 
   getPeerConnection(peerId: string): RTCPeerConnection | undefined {

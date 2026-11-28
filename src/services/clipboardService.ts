@@ -5,7 +5,7 @@ class ClipboardService {
     socket.emit('clipboard-share', { to, text });
   }
 
-  onReceive(callback: (data: { from: string; text: string }) => void) {
+  onReceive(callback: (data: { from: string; fromName?: string; text: string }) => void) {
     socket.on('clipboard-receive', callback);
     return () => {
       socket.off('clipboard-receive', callback);

@@ -1,4 +1,5 @@
 import { io, Socket } from "socket.io-client";
+import { forgetPair, pairTokens, savePair } from "@/services/pairStore";
 
 let SOCKET_URL = import.meta.env.VITE_SERVER_URL;
 
@@ -14,8 +15,10 @@ if (
   );
 }
 
-const clientId = localStorage.getItem("deviceId");
-const deviceName = localStorage.getItem("deviceName");
+const stored = (key: string) => {
+  const v = localStorage.getItem(key);
+  return v && v !== "undefined" ? v : undefined;
+};
 
 const socket = io(SOCKET_URL, {
   transports: ["polling", "websocket"], // Start with polling for better reliability behind proxies/Render
@@ -25,11 +28,59 @@ const socket = io(SOCKET_URL, {
   timeout: 30000, // Increased timeout for waking up Render instances
   autoConnect: true,
   path: "/socket.io",
-  query: {
-    ...(clientId && clientId !== "undefined" && { clientId }),
-    ...(deviceName && deviceName !== "undefined" && { deviceName }),
-  },
+  // Evaluated on every (re)connect, so it always carries the latest identity.
+  // clientSecret proves we own clientId (the server issues it on first connect).
+  auth: (cb) =>
+    cb({
+      clientId: stored("deviceId"),
+      clientSecret: stored("deviceSecret"),
+      deviceName: stored("deviceName"),
+      // Lets paired devices on other networks see us
+      pairTokens: pairTokens(),
+    }),
 }) as Socket;
+
+// Keep our identity in sync with what the server assigned. The server only
+// sends `secret` when it issues a new one (first connect, or when the stored
+// id/secret pair was rejected and we got a fresh identity).
+socket.on("deviceInfo", (info: { id?: string; secret?: string }) => {
+  if (!info?.id) return;
+  const storedId = localStorage.getItem("deviceId");
+  if (info.secret) {
+    localStorage.setItem("deviceSecret", info.secret);
+  } else if (storedId && storedId !== info.id) {
+    // Our old id was rejected and no new secret came with the new one
+    localStorage.removeItem("deviceSecret");
+  }
+  localStorage.setItem("deviceId", info.id);
+});
+
+// Someone entered the pairing code this device showed
+socket.on("paired", (p: { peerId?: string; peerName?: string; token?: string }) => {
+  if (p?.peerId && p.token) savePair(p.peerId, p.peerName, p.token);
+});
+
+// A paired device unpaired us; drop its token too
+socket.on("unpaired", (p: { peerId?: string }) => {
+  if (!p?.peerId) return;
+  forgetPair(p.peerId);
+  socket.emit("pair-sync", pairTokens());
+});
+
+// ICE servers (STUN + optional short-lived TURN) are provided by the server.
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
+];
+let iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
+socket.on("iceServers", (servers: RTCIceServer[]) => {
+  if (Array.isArray(servers) && servers.length > 0) iceServers = servers;
+});
+export const getIceServers = (): RTCIceServer[] => iceServers;
+
+const reconnectPayload = () => ({
+  deviceId: localStorage.getItem("deviceId"),
+  secret: localStorage.getItem("deviceSecret"),
+});
 
 let reconnectAttempts = 0;
 
@@ -43,7 +94,7 @@ socket.on("connect", () => {
       "Reconnecting with existing device ID:",
       localStorage.getItem("deviceId")
     );
-    socket.emit("deviceReconnect", localStorage.getItem("deviceId"));
+    socket.emit("deviceReconnect", reconnectPayload());
   } else {
     console.log("Announcing as new device");
     socket.emit("deviceAnnounce");
@@ -57,7 +108,7 @@ socket.on("connect", () => {
 socket.on("reconnect", () => {
   console.log("Reconnected to server");
   if (localStorage.getItem("deviceId")) {
-    socket.emit("deviceReconnect", localStorage.getItem("deviceId"));
+    socket.emit("deviceReconnect", reconnectPayload());
   } else {
     socket.emit("deviceAnnounce");
   }

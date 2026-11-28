@@ -2,6 +2,11 @@ import { useState, useEffect, useCallback } from "react";
 import { socket } from "@/services/socket";
 import { generateAvatar } from "@/services/avatar";
 import { Device } from "@/types/device";
+import { renamePair } from "@/services/pairStore";
+
+// Same URL shape the mobile app publishes, so peers on either platform can use it.
+const dicebearUrl = (seed: string) =>
+  `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(seed)}`;
 
 export function useDevices() {
   const [currentDevice, setCurrentDevice] = useState<Device | null>(() => {
@@ -38,8 +43,12 @@ export function useDevices() {
     };
 
     setCurrentDevice(updated);
-    if (socket.connected) {
-      socket.emit("updateDeviceName", cleanName);
+    if (socket.connected && updated.id) {
+      socket.emit("updateDevice", {
+        deviceId: updated.id,
+        name: cleanName,
+        avatar: dicebearUrl(cleanName),
+      });
     }
   }, [currentDevice]);
 
@@ -57,8 +66,11 @@ export function useDevices() {
     };
 
     setCurrentDevice(updated);
-    if (socket.connected) {
-      socket.emit("updateAvatarSeed", randomSeed);
+    if (socket.connected && updated.id) {
+      socket.emit("updateDevice", {
+        deviceId: updated.id,
+        avatar: dicebearUrl(randomSeed),
+      });
     }
   }, [currentDevice]);
 
@@ -81,7 +93,6 @@ export function useDevices() {
       };
 
       setCurrentDevice(deviceWithAvatar);
-      localStorage.setItem("deviceId", device.id);
       localStorage.setItem("deviceName", device.name);
     };
 
@@ -107,6 +118,9 @@ export function useDevices() {
           avatar: generateAvatar(device.name),
         });
       });
+
+      // Remember current names of paired devices for when they're offline
+      uniqueMap.forEach((d) => d.paired && renamePair(d.id, d.name));
 
       setConnectedDevices(Array.from(uniqueMap.values()));
     };
