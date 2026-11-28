@@ -4,6 +4,7 @@ import rtcService from "@/services/rtcService";
 import { useHaptics } from "./useHaptics";
 import { useWakeLock } from "./useWakeLock";
 import { addToHistory } from "@/utils/history";
+import toast from "react-hot-toast";
 
 export function useFileTransfer() {
   const { triggerHaptic } = useHaptics();
@@ -84,7 +85,9 @@ export function useFileTransfer() {
           onError: (error) => {
             console.error("Transfer error:", error);
             triggerHaptic("error");
+            toast.error(error?.message || "Transfer failed", { duration: 6000 });
             setIsSending(false);
+            setIsPreparing(false);
             setProgress(0);
             setCancelTransfer(null);
             releaseWakeLock();

@@ -9,6 +9,9 @@ import {
 import { eventBus, EVENTS } from "../utils/events";
 import { socket } from "./socket";
 
+/** How long a sender waits for the peer connection before giving up. */
+export const CONNECT_TIMEOUT_MS = 25_000;
+
 class RTCService {
   private connectionManager: InstanceType<typeof ConnectionManagerClass>;
   private dataChannelManager: InstanceType<typeof DataChannelManagerClass>;
@@ -236,6 +239,21 @@ class RTCService {
     });
     dataChannel.bufferedAmountLowThreshold = 4 * 1024 * 1024;
     this.setupDataChannel(peerId, dataChannel);
+
+    // If the two devices can't reach each other (no direct path and no TURN
+    // relay), ICE never connects. Tell the user instead of waiting forever.
+    const request = this.transferRequests.get(peerId);
+    setTimeout(() => {
+      if (dataChannel.readyState === "open") return;
+      if (this.transferRequests.get(peerId) !== request) return; // finished or replaced
+      this.transferRequests.delete(peerId);
+      this.cleanupPeer(peerId);
+      callbacks.onError(
+        new Error(
+          "Couldn't connect to the other device. Your network may block direct connections between devices."
+        )
+      );
+    }, CONNECT_TIMEOUT_MS);
 
     // Explicitly create and dispatch the offer to ensure negotiation is never stalled
     try {
