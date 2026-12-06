@@ -128,12 +128,37 @@ class RTCService {
       }
     } else {
       await this.fileTransferManager.addChunk(peerId, event.data);
-      const channel = this.dataChannelManager.getDataChannel(peerId);
-      if (channel && channel.readyState === "open") {
-        channel.send(
-          JSON.stringify({ type: "ack", byteLength: event.data.byteLength })
-        );
-      }
+      this.queueAck(peerId, event.data.byteLength);
+    }
+  }
+
+  /**
+   * Acknowledges received data in batches (every 1 MB, or once the data
+   * pauses) instead of one message per chunk. Senders add up the byte counts.
+   */
+  private pendingAcks = new Map<string, number>();
+  private ackTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private static ACK_EVERY = 1024 * 1024;
+
+  private queueAck(peerId: string, bytes: number): void {
+    const pending = (this.pendingAcks.get(peerId) || 0) + bytes;
+    this.pendingAcks.set(peerId, pending);
+    if (pending >= RTCService.ACK_EVERY) {
+      this.flushAck(peerId);
+    } else if (!this.ackTimers.has(peerId)) {
+      this.ackTimers.set(peerId, setTimeout(() => this.flushAck(peerId), 20));
+    }
+  }
+
+  private flushAck(peerId: string): void {
+    const timer = this.ackTimers.get(peerId);
+    if (timer) clearTimeout(timer);
+    this.ackTimers.delete(peerId);
+    const pending = this.pendingAcks.get(peerId) || 0;
+    this.pendingAcks.delete(peerId);
+    const channel = this.dataChannelManager.getDataChannel(peerId);
+    if (pending > 0 && channel && channel.readyState === "open") {
+      channel.send(JSON.stringify({ type: "ack", byteLength: pending }));
     }
   }
 

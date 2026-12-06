@@ -65,25 +65,24 @@ class RTCFileTransferManager {
   private dirHandles: Map<string, FileSystemHandle> = new Map();
   private currentFileIndices: Map<string, number> = new Map();
   private taskQueues: Map<string, SequentialTaskQueue> = new Map();
-  private ackWaiters: Map<string, { resolve: () => void; threshold: number }> =
-    new Map();
+  /** Wakes a paused sender when acknowledgements arrive. */
+  private ackWakers: Map<string, () => void> = new Map();
   private totalAcked: Map<string, number> = new Map();
   private lastReceiverUiUpdate: Map<string, number> = new Map();
   /** Aborts the in-progress send for a peer (cancel / disconnect). */
   private activeSends: Map<string, (err: Error) => void> = new Map();
 
-  private static CHUNK_SIZE = 256 * 1024; // 256KB - Optimal for mobile network stacks
-  private static BUFFER_THRESHOLD = 4 * 1024 * 1024; // 4MB safe network buffer
+  private static CHUNK_SIZE = 256 * 1024; // largest message every browser / libwebrtc accepts
+  private static READ_BLOCK = 8 * 1024 * 1024; // read ahead in big blocks
+  private static HIGH_WATER = 8 * 1024 * 1024; // pause above this much queued in the channel
+  private static LOW_WATER = 2 * 1024 * 1024; // (Chrome closes the channel past 16 MB)
+  private static MAX_UNACKED = 32 * 1024 * 1024; // don't run further ahead of the receiver
 
   public handleAck(peerId: string, byteLength: number): void {
     const currentAcked = (this.totalAcked.get(peerId) || 0) + byteLength;
     this.totalAcked.set(peerId, currentAcked);
 
-    const waiter = this.ackWaiters.get(peerId);
-    if (waiter && currentAcked >= waiter.threshold) {
-      this.ackWaiters.delete(peerId);
-      waiter.resolve();
-    }
+    this.ackWakers.get(peerId)?.();
   }
 
   public initializeSender(
@@ -138,183 +137,132 @@ class RTCFileTransferManager {
     );
   }
 
-  public async sendFile(
+  /**
+   * Streams one file over the data channel as fast as the link allows.
+   *
+   * - Reads 8 MB blocks ahead (reading the next block while the current one
+   *   is being sent), then sends them as 256 KB messages.
+   * - Paces itself on the channel's own send buffer (bufferedAmount), which
+   *   tracks the real network rate, and caps unacknowledged data so a slow
+   *   receiver (disk, phone) isn't flooded.
+   * - "file-complete" goes out right after the data: the channel is ordered,
+   *   so it always arrives after the last chunk.
+   */
+  public sendFile(
     peerId: string,
     file: File,
     dataChannel: RTCDataChannel
   ): Promise<void> {
-    const worker = new Worker(new URL("./TransferWorker.ts", import.meta.url), {
-      type: "module",
-    });
-
-    // Configure the data channel for high-speed bursts
-    dataChannel.bufferedAmountLowThreshold = 2 * 1024 * 1024; // 2MB "low" signal
+    const CHUNK = RTCFileTransferManager.CHUNK_SIZE;
+    const READ_BLOCK = RTCFileTransferManager.READ_BLOCK;
+    const HIGH_WATER = RTCFileTransferManager.HIGH_WATER;
+    const MAX_UNACKED = RTCFileTransferManager.MAX_UNACKED;
 
     return new Promise<void>((resolveSend, rejectSend) => {
       let settled = false;
-      const resolve = () => {
-        if (settled) return;
-        settled = true;
-        this.activeSends.delete(peerId);
-        resolveSend();
-      };
-      const reject = (err: unknown) => {
-        if (settled) return;
-        settled = true;
-        this.activeSends.delete(peerId);
-        worker.terminate();
-        dataChannel.onbufferedamountlow = null;
-        rejectSend(err);
-      };
-      this.activeSends.set(peerId, reject);
+      const wakers = new Set<() => void>();
+      const wakeAll = () => wakers.forEach((w) => w());
 
-      let readOffset = 0;
+      const finish = (err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        this.activeSends.delete(peerId);
+        this.ackWakers.delete(peerId);
+        dataChannel.onbufferedamountlow = null;
+        wakeAll();
+        if (err) rejectSend(err);
+        else resolveSend();
+      };
+      this.activeSends.set(peerId, (err) => finish(err));
+      this.ackWakers.set(peerId, wakeAll);
+
+      dataChannel.bufferedAmountLowThreshold = RTCFileTransferManager.LOW_WATER;
+      dataChannel.onbufferedamountlow = wakeAll;
+
+      /** Resolves once [ready] holds (re-checked on every buffer drain / ack). */
+      const waitUntil = (ready: () => boolean) =>
+        new Promise<void>((res) => {
+          const check = () => {
+            if (settled || ready()) {
+              wakers.delete(check);
+              res();
+            }
+          };
+          wakers.add(check);
+          check();
+        });
+
+      const batchBase = this.sentSizes.get(peerId) || 0;
+      const unacked = () => batchBase + sentOffset - (this.totalAcked.get(peerId) || 0);
       let sentOffset = 0;
       let lastUiUpdate = 0;
-      const batchBase = this.sentSizes.get(peerId) || 0;
 
-      const MAX_IN_FLIGHT = 8 * 1024 * 1024; // 8MB Sliding Window
-      let isWaitingForAck = false;
+      const readBlock = (start: number): Promise<ArrayBuffer | null> =>
+        start < file.size
+          ? file.slice(start, Math.min(start + READ_BLOCK, file.size)).arrayBuffer()
+          : Promise.resolve(null);
 
-      const requestNextChunk = () => {
-        if (settled) return;
-        if (dataChannel.readyState !== "open") {
-          reject(new Error("Connection lost"));
-          return;
-        }
-        if (readOffset >= file.size) return;
-
-        // Flow control balancing Network vs Disk capacity
-        const totalSentSoFar = batchBase + sentOffset;
-        const inFlight = totalSentSoFar - (this.totalAcked.get(peerId) || 0);
-
-        if (
-          inFlight > MAX_IN_FLIGHT ||
-          dataChannel.bufferedAmount > RTCFileTransferManager.BUFFER_THRESHOLD
-        ) {
-          if (!isWaitingForAck) {
-            isWaitingForAck = true;
-            this.ackWaiters.set(peerId, {
-              threshold: (this.totalAcked.get(peerId) || 0) + MAX_IN_FLIGHT / 2,
-              resolve: () => {
-                isWaitingForAck = false;
-                requestNextChunk();
-              },
-            });
-          }
-          return;
-        }
-
-        worker.postMessage({
-          type: "read",
-          file,
-          offset: readOffset,
-          chunkSize: RTCFileTransferManager.CHUNK_SIZE,
+      const reportProgress = (force = false) => {
+        const now = Date.now();
+        if (!force && now - lastUiUpdate <= 200) return;
+        lastUiUpdate = now;
+        const batchTotal = this.totalSizes.get(peerId) || file.size;
+        const totalSent = batchBase + sentOffset;
+        const progress = Math.min(100, Math.round((totalSent / batchTotal) * 100));
+        const speed = totalSent / ((now - (this.startTime.get(peerId) || now)) / 1000 || 0.001);
+        this.callbacks.get(peerId)?.onProgress(progress);
+        eventBus.emit(EVENTS.TRANSFER_STATS_UPDATE, {
+          peerId,
+          speed,
+          progress,
+          totalSize: batchTotal,
+          sentSize: totalSent,
         });
-        readOffset += Math.min(
-          RTCFileTransferManager.CHUNK_SIZE,
-          file.size - readOffset
-        );
       };
 
-      dataChannel.onbufferedamountlow = () => requestNextChunk();
+      (async () => {
+        let next = readBlock(0);
+        while (sentOffset < file.size) {
+          const block = await next;
+          if (settled) return;
+          if (!block || block.byteLength === 0) throw new Error("Couldn't read the file");
+          const blockStart = sentOffset;
+          next = readBlock(blockStart + block.byteLength); // read ahead
 
-      worker.onmessage = async (e: MessageEvent) => {
-        const { type, chunk, byteLength, error } = e.data;
-
-        if (type === "chunk") {
-          try {
-            if (dataChannel.readyState !== "open") {
-              worker.terminate();
-              return reject(new Error("Connection lost"));
-            }
-
-            dataChannel.send(chunk);
-            sentOffset += byteLength;
-
-            requestNextChunk();
-
-            const now = Date.now();
-            if (now - lastUiUpdate > 200 || sentOffset >= file.size) {
-              const batchTotal = this.totalSizes.get(peerId) || file.size;
-              const totalSent = batchBase + sentOffset;
-              const progress = Math.min(
-                100,
-                Math.round((totalSent / batchTotal) * 100)
+          for (let p = 0; p < block.byteLength; p += CHUNK) {
+            if (
+              dataChannel.bufferedAmount > HIGH_WATER ||
+              unacked() > MAX_UNACKED
+            ) {
+              await waitUntil(
+                () =>
+                  dataChannel.readyState !== "open" ||
+                  (dataChannel.bufferedAmount <= HIGH_WATER / 2 && unacked() <= MAX_UNACKED / 2)
               );
-              const speed =
-                totalSent /
-                ((now - (this.startTime.get(peerId) || now)) / 1000 || 0.001);
-
-              this.callbacks.get(peerId)?.onProgress(progress);
-              eventBus.emit(EVENTS.TRANSFER_STATS_UPDATE, {
-                peerId,
-                speed,
-                progress,
-                totalSize: batchTotal,
-                sentSize: totalSent,
-              });
-              lastUiUpdate = now;
             }
-
-            if (sentOffset >= file.size) {
-              worker.terminate();
-
-              const checkBufferAndComplete = () => {
-                if (dataChannel.bufferedAmount === 0 || dataChannel.readyState !== "open") {
-                  try {
-                    dataChannel.send(
-                      JSON.stringify({
-                        type: "file-complete",
-                        // Must match the name sent in the metadata message,
-                        // which uses the relative path for folder uploads.
-                        name:
-                          (file as File & { webkitRelativePath?: string })
-                            .webkitRelativePath || file.name,
-                      })
-                    );
-                  } catch (e) {
-                    console.warn("[RTC] Failed to send file-complete signal", e);
-                  }
-                  this.sentSizes.set(peerId, batchBase + file.size);
-                  resolve();
-                } else {
-                  setTimeout(checkBufferAndComplete, 50);
-                }
-              };
-
-              checkBufferAndComplete();
-            }
-          } catch (err) {
-            worker.terminate();
-            return reject(err);
+            if (settled) return;
+            if (dataChannel.readyState !== "open") throw new Error("Connection lost");
+            const len = Math.min(CHUNK, block.byteLength - p);
+            dataChannel.send(new Uint8Array(block, p, len));
+            sentOffset += len;
+            reportProgress();
           }
-        } else if (type === "error") {
-          worker.terminate();
-          reject(new Error(error));
         }
-      };
-
-      // Empty files have no chunks; finish them straight away
-      if (file.size === 0) {
-        worker.terminate();
-        try {
-          dataChannel.send(
-            JSON.stringify({
-              type: "file-complete",
-              name:
-                (file as File & { webkitRelativePath?: string })
-                  .webkitRelativePath || file.name,
-            })
-          );
-          resolve();
-        } catch (err) {
-          reject(err);
-        }
-        return;
-      }
-
-      requestNextChunk();
+        if (settled) return;
+        reportProgress(true);
+        dataChannel.send(
+          JSON.stringify({
+            type: "file-complete",
+            // Must match the name sent in the metadata message,
+            // which uses the relative path for folder uploads.
+            name:
+              (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+              file.name,
+          })
+        );
+        this.sentSizes.set(peerId, batchBase + file.size);
+        finish();
+      })().catch(finish);
     });
   }
 
@@ -498,7 +446,7 @@ class RTCFileTransferManager {
     this.taskQueues.delete(peerId);
     this.currentFileIndices.delete(peerId);
     this.dirHandles.delete(peerId);
-    this.ackWaiters.delete(peerId);
+    this.ackWakers.delete(peerId);
     this.totalAcked.delete(peerId);
     this.startTime.delete(peerId);
     this.lastReceiverUiUpdate.delete(peerId);
